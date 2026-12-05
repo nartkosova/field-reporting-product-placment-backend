@@ -130,8 +130,10 @@ export const getAllCompetitorsWithCategories = async (
 
     const [rows] = await db.promise().query<RowDataPacket[]>(query);
 
+    // No brand/category links yet is a normal state (the app prefetches this
+    // on every start), not a missing resource.
     if (!rows.length) {
-      res.status(404).json({ error: "No categories found" });
+      res.json([]);
       return;
     }
 

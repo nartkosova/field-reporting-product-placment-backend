@@ -1,3 +1,4 @@
+import { isWorkingStatus } from "../utils/workLogStatus";
 import db from "../models/db";
 import { ResultSetHeader, RowDataPacket } from "mysql2";
 import { WorkEntryInput, WorkEntryType } from "../utils/workEntry";
@@ -151,7 +152,7 @@ const loadOwnTodayDay = async (workLogDayId: number, userId: number) => {
     throw new AttendanceError(400, "Check-in lejohet vetëm për ditën e sotme.");
   }
 
-  if (day.status !== "planned_work") {
+  if (!isWorkingStatus(day.status)) {
     throw new AttendanceError(400, "Check-in lejohet vetëm për ditë pune.");
   }
 
@@ -614,7 +615,7 @@ export const buildDayVerifications = async (
     const workedMinutes =
       checkIn && checkOut ? Math.round((checkOut.getTime() - checkIn.getTime()) / 60000) : null;
 
-    const isWorkDay = day.status === "planned_work";
+    const isWorkDay = isWorkingStatus(day.status);
 
     const isPastDay = formatDateOnly(detail.work_date ?? day.work_date) < todayInAppTimezone();
     let estimatedCheckOut: Date | null = null;
@@ -871,7 +872,7 @@ export const getDayOverview = async (date: string) => {
     const checkOut = row.check_out_at ? new Date(row.check_out_at) : null;
     const state: LiveState = !row.work_log_day_id
       ? "missing"
-      : row.status !== "planned_work"
+      : !isWorkingStatus(row.status)
       ? "absence"
       : !checkIn
       ? "not_started"

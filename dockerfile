@@ -15,5 +15,7 @@ RUN npm run build
 # Expose port
 EXPOSE 3000
 
-# Run compiled backend
-CMD ["node", "src/index.js"]
+# Run compiled backend. With RUN_MIGRATIONS=true (set it in Railway) pending
+# Prisma migrations are applied first; if one fails the container exits instead
+# of serving against a half-migrated database.
+CMD ["sh", "-c", "if [ \"$RUN_MIGRATIONS\" = \"true\" ]; then npx prisma migrate deploy || exit 1; fi; exec node src/index.js"]

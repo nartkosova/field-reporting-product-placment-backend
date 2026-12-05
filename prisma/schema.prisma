@@ -59,6 +59,12 @@ enum ProductCategory {
   G
 }
 
+enum MissingThresholdScope {
+  default
+  category
+  product
+}
+
 enum RecordType {
   FACINGS
   PRESENCE
@@ -67,7 +73,11 @@ enum RecordType {
 enum WorkLogStatus {
   planned_work
   vacation
+  holiday
   sick_day
+  day_off
+  business_trip
+  training
   other
 }
 
@@ -104,6 +114,7 @@ model User {
   storeVisits         StoreVisit[]
   storeVisitPhotos    StoreVisitPhoto[]
   workLogDays         WorkLogDay[]
+  missingChecks       MissingCheck[]
 
   @@map("users")
 }
@@ -133,6 +144,7 @@ model WorkLogDay {
   competitorFacings   CompetitorFacing[]
   podravkaFacings     PodravkaFacing[]
   reportPhotos        ReportPhoto[]
+  missingChecks       MissingCheck[]
 
   @@unique([userId, workDate], map: "uniq_user_work_date")
   @@index([userId], map: "idx_work_log_days_user_id")
@@ -221,6 +233,7 @@ model Store {
   competitorFacings   CompetitorFacing[]
   podravkaFacings     PodravkaFacing[]
   reportPhotos        ReportPhoto[]
+  missingChecks       MissingCheck[]
 
   @@map("stores")
 }
@@ -300,6 +313,7 @@ model PodravkaProduct {
   createdAt           DateTime?            @default(dbgenerated("CURRENT_TIMESTAMP")) @map("created_at") @db.Timestamp(0)
   facings             PodravkaFacing[]
   rankings            ProductRanking[]
+  missingCheckItems   MissingCheckItem[]
 
   @@map("podravka_products")
 }
@@ -385,4 +399,48 @@ model CompetitorBrandCategory {
 
   @@index([competitorId], map: "competitor_id")
   @@map("competitor_brand_categories")
+}
+
+model MissingCheck {
+  checkId             Int                  @id @default(autoincrement()) @map("check_id")
+  batchId             String               @unique(map: "uniq_missing_checks_batch_id") @map("batch_id") @db.VarChar(45)
+  userId              Int                  @map("user_id")
+  storeId             Int                  @map("store_id")
+  workLogDayId        Int?                 @map("work_log_day_id")
+  category            String               @db.VarChar(255)
+  checkedAt           DateTime             @default(now()) @map("checked_at") @db.Timestamp(0)
+  createdAt           DateTime             @default(now()) @map("created_at") @db.Timestamp(0)
+  user                User                 @relation(fields: [userId], references: [userId], map: "missing_checks_ibfk_1")
+  store               Store                @relation(fields: [storeId], references: [storeId], map: "missing_checks_ibfk_2")
+  workLogDay          WorkLogDay?          @relation(fields: [workLogDayId], references: [workLogDayId], onDelete: SetNull, map: "missing_checks_ibfk_3")
+  items               MissingCheckItem[]
+
+  @@index([storeId], map: "idx_missing_checks_store_id")
+  @@index([userId], map: "idx_missing_checks_user_id")
+  @@index([workLogDayId], map: "idx_missing_checks_work_log_day_id")
+  @@map("missing_checks")
+}
+
+model MissingCheckItem {
+  itemId              Int                  @id @default(autoincrement()) @map("item_id")
+  checkId             Int                  @map("check_id")
+  productId           Int                  @map("product_id")
+  isLow               Boolean              @default(false) @map("is_low")
+  check               MissingCheck         @relation(fields: [checkId], references: [checkId], onDelete: Cascade, map: "missing_check_items_ibfk_1")
+  product             PodravkaProduct      @relation(fields: [productId], references: [productId], onDelete: Cascade, map: "missing_check_items_ibfk_2")
+
+  @@unique([checkId, productId], map: "uniq_missing_check_items_check_product")
+  @@index([productId], map: "idx_missing_check_items_product_id")
+  @@map("missing_check_items")
+}
+
+model MissingThreshold {
+  thresholdId         Int                   @id @default(autoincrement()) @map("threshold_id")
+  scope               MissingThresholdScope
+  scopeKey            String                @default("") @map("scope_key") @db.VarChar(255)
+  threshold           Int
+  updatedAt           DateTime              @default(now()) @updatedAt @map("updated_at") @db.Timestamp(0)
+
+  @@unique([scope, scopeKey], map: "uniq_missing_thresholds_scope")
+  @@map("missing_thresholds")
 }

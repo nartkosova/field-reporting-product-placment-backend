@@ -17,6 +17,7 @@ import photoRoutes from "./routes/photoRoutes";
 import llmRoutes from "./routes/llmRoutes";
 import path from "path";
 import geminiRoutes from "./routes/geminiRoutes";
+import missingRoutes from "./routes/missingRoutes";
 import workDayRoutes from "./routes/workDayRoutes";
 import analyticsRoutes from "./routes/analyticsRoutes";
 const app = express();
@@ -110,6 +111,14 @@ app.use(
   middleware.authenticateToken,
   middleware.userExtractor,
   workDayRoutes
+);
+app.use(
+  "/api/missing",
+  middleware.tokenExtractor,
+  middleware.authenticateToken,
+  middleware.userExtractor,
+  middleware.rejectManualUserId,
+  missingRoutes
 );
 app.use(
   "/api/analytics",

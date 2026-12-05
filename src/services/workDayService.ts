@@ -1,8 +1,17 @@
+import { isWorkingStatus } from "../utils/workLogStatus";
 import db from "../models/db";
 import { ResultSetHeader, RowDataPacket } from "mysql2";
 import { buildDayVerifications, DayVerification } from "./attendanceService";
 
-export type WorkLogStatus = "planned_work" | "vacation" | "sick_day" | "other";
+export type WorkLogStatus =
+  | "planned_work"
+  | "vacation"
+  | "holiday"
+  | "sick_day"
+  | "day_off"
+  | "business_trip"
+  | "training"
+  | "other";
 export type WorkActivityType =
   | "ppl"
   | "photo_report"
@@ -79,10 +88,24 @@ export interface DetailedWorkDayReportRow {
   verification: DayVerification | null;
 }
 
+export interface DetailedWorkDayReportSummary {
+  user_count: number;
+  kilometers_driven: number;
+  fuel_liters: number;
+  fuel_cost: number;
+  other_travel_cost: number;
+  fuel_entries: number;
+  status_counts: Record<string, number>;
+}
+
 const VALID_STATUSES = new Set<WorkLogStatus>([
   "planned_work",
   "vacation",
+  "holiday",
   "sick_day",
+  "day_off",
+  "business_trip",
+  "training",
   "other",
 ]);
 
@@ -485,7 +508,7 @@ export const updateWorkLogDay = async (
   if (
     (existing as Record<string, any>).check_in_at &&
     (formatDateOnly((existing as Record<string, any>).work_date) !== payload.work_date.slice(0, 10) ||
-      (payload.status || "planned_work") !== "planned_work")
+      !isWorkingStatus(payload.status))
   ) {
     throw new Error("WORK_DAY_CHECKED_IN");
   }
@@ -744,7 +767,7 @@ export const getDetailedWorkDayReport = async ({
   targetUserIds,
   startDate,
   endDate,
-  status,
+  statuses,
   limit,
   offset,
 }: {
@@ -753,10 +776,14 @@ export const getDetailedWorkDayReport = async ({
   targetUserIds?: number[];
   startDate?: string;
   endDate?: string;
-  status?: string;
+  statuses?: string[];
   limit: number;
   offset: number;
-}): Promise<{ data: DetailedWorkDayReportRow[]; total: number }> => {
+}): Promise<{
+  data: DetailedWorkDayReportRow[];
+  total: number;
+  summary: DetailedWorkDayReportSummary;
+}> => {
   const where: string[] = [];
   const params: Array<string | number> = [];
 
@@ -780,21 +807,55 @@ export const getDetailedWorkDayReport = async ({
     params.push(endDate);
   }
 
-  if (status && VALID_STATUSES.has(status as WorkLogStatus)) {
-    where.push("wld.status = ?");
-    params.push(status);
+  const validStatuses = (statuses || []).filter((value) =>
+    VALID_STATUSES.has(value as WorkLogStatus)
+  );
+  if (validStatuses.length) {
+    where.push(`wld.status IN (${validStatuses.map(() => "?").join(",")})`);
+    params.push(...validStatuses);
   }
 
   const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
+  // Totals cover every row matching the filters, not only the current page.
   const [countRows] = await db.promise().query<RowDataPacket[]>(
     `
-      SELECT COUNT(*) AS total
+      SELECT
+        COUNT(*) AS total,
+        COUNT(DISTINCT wld.user_id) AS user_count,
+        COALESCE(SUM(wld.kilometers_driven), 0) AS kilometers_driven,
+        COALESCE(SUM(wld.fuel_liters), 0) AS fuel_liters,
+        COALESCE(SUM(wld.fuel_cost), 0) AS fuel_cost,
+        COALESCE(SUM(wld.other_travel_cost), 0) AS other_travel_cost,
+        SUM(CASE WHEN wld.fuel_cost IS NOT NULL OR wld.fuel_liters IS NOT NULL THEN 1 ELSE 0 END) AS fuel_entries
       FROM work_log_days wld
       ${whereClause}
     `,
     params
   );
+
+  const [statusCountRows] = await db.promise().query<RowDataPacket[]>(
+    `
+      SELECT wld.status, COUNT(*) AS count
+      FROM work_log_days wld
+      ${whereClause}
+      GROUP BY wld.status
+    `,
+    params
+  );
+
+  const totals = countRows[0] || {};
+  const summary: DetailedWorkDayReportSummary = {
+    user_count: Number(totals.user_count || 0),
+    kilometers_driven: Number(totals.kilometers_driven || 0),
+    fuel_liters: Number(totals.fuel_liters || 0),
+    fuel_cost: Number(totals.fuel_cost || 0),
+    other_travel_cost: Number(totals.other_travel_cost || 0),
+    fuel_entries: Number(totals.fuel_entries || 0),
+    status_counts: Object.fromEntries(
+      statusCountRows.map((row) => [String(row.status), Number(row.count || 0)])
+    ),
+  };
 
   const [rows] = await db.promise().query<RowDataPacket[]>(
     `
@@ -827,7 +888,7 @@ export const getDetailedWorkDayReport = async ({
   const workLogDayIds = rows.map((row) => Number(row.work_log_day_id));
 
   if (!workLogDayIds.length) {
-    return { data: [], total: Number(countRows[0]?.total || 0) };
+    return { data: [], total: Number(countRows[0]?.total || 0), summary };
   }
 
   const placeholders = workLogDayIds.map(() => "?").join(",");
@@ -927,6 +988,7 @@ export const getDetailedWorkDayReport = async ({
 
   return {
     total: Number(countRows[0]?.total || 0),
+    summary,
     data: rows.map((row) => {
       const dayId = Number(row.work_log_day_id);
       return {

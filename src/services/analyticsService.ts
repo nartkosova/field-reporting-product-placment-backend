@@ -1,3 +1,4 @@
+import { WORKING_STATUSES_SQL } from "../utils/workLogStatus";
 import db from "../models/db";
 import { RowDataPacket } from "mysql2";
 import { storeVisibleToUsers } from "./storeAssignmentService";
@@ -178,7 +179,7 @@ export const getOverview = async (
       `
         SELECT
           COUNT(*) AS work_days,
-          SUM(CASE WHEN wld.status <> 'planned_work' THEN 1 ELSE 0 END) AS absence_days,
+          SUM(CASE WHEN wld.status NOT IN (${WORKING_STATUSES_SQL}) THEN 1 ELSE 0 END) AS absence_days,
           COALESCE(SUM(wld.kilometers_driven), 0) AS kilometers_driven,
           COALESCE(SUM(wld.fuel_cost), 0) AS fuel_cost,
           COALESCE(SUM(wld.fuel_liters), 0) AS fuel_liters,
@@ -377,7 +378,7 @@ export const getEmployeeBreakdown = async (
           SELECT
             wld.user_id,
             COUNT(*) AS work_days,
-            SUM(CASE WHEN wld.status <> 'planned_work' THEN 1 ELSE 0 END) AS absence_days,
+            SUM(CASE WHEN wld.status NOT IN (${WORKING_STATUSES_SQL}) THEN 1 ELSE 0 END) AS absence_days,
             COALESCE(SUM(wld.kilometers_driven), 0) AS kilometers_driven,
             COALESCE(SUM(wld.fuel_cost), 0) AS fuel_cost
           FROM work_log_days wld

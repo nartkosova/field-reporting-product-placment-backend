@@ -351,4 +351,127 @@ describe("API", () => {
       assert.ok(ids.includes(storeA) && ids.includes(storeB));
     });
   });
+  describe("work day categories and report totals", () => {
+    it("accepts the new categories and totals fuel over the filtered rows", async () => {
+      const reporter = await insertUser("fuel-reporter", "employee");
+      const days = [
+        { work_date: "2026-01-05", status: "planned_work", start_kilometers: 100, end_kilometers: 250, fuel_liters: 20, fuel_cost: 30 },
+        { work_date: "2026-01-06", status: "planned_work", start_kilometers: 250, end_kilometers: 300, fuel_liters: 5, fuel_cost: 8.5 },
+        { work_date: "2026-01-07", status: "holiday" },
+        { work_date: "2026-01-08", status: "day_off" },
+      ];
+      for (const day of days) {
+        assert.equal((await api(reporter, "POST", "/work-days", day)).status, 201);
+      }
+      assert.equal(
+        (await api(reporter, "POST", "/work-days", { work_date: "2026-01-09", status: "nope" })).status,
+        400
+      );
+
+      const all = await api(adminId, "GET", `/work-days/report/detailed?user_id=${reporter}&limit=2`);
+      assert.equal(all.body.total, 4);
+      assert.equal(all.body.data.length, 2);
+      assert.equal(all.body.summary.kilometers_driven, 200);
+      assert.equal(all.body.summary.fuel_liters, 25);
+      assert.equal(all.body.summary.fuel_cost, 38.5);
+      assert.equal(all.body.summary.status_counts.planned_work, 2);
+      assert.equal(all.body.summary.status_counts.holiday, 1);
+
+      const filtered = await api(
+        adminId,
+        "GET",
+        `/work-days/report/detailed?user_id=${reporter}&status[]=holiday&status[]=day_off`
+      );
+      assert.equal(filtered.body.total, 2);
+      assert.equal(filtered.body.summary.fuel_cost, 0);
+    });
+  });
+  describe("missing reports", () => {
+    it("flags a store/product after N low checks in a row, per store, with overrides", async () => {
+      const category = `MissCat-${suffix}`;
+      const insertProduct = async (code: string) => {
+        const [result] = await db.promise().execute<ResultSetHeader>(
+          `INSERT INTO podravka_products (business_unit, category, name, podravka_code, product_category)
+           VALUES ('BU', ?, ?, ?, 'A')`,
+          [category, `Prod ${code}`, `${code}-${suffix}`]
+        );
+        return result.insertId;
+      };
+      const p1 = await insertProduct("M1");
+      const p2 = await insertProduct("M2");
+      let n = 0;
+      const check = async (storeId: number, lows: Record<number, boolean>) => {
+        n += 1;
+        const res = await api(employeeId, "POST", "/missing/checks", {
+          batch_id: `miss-${suffix}-${n}`,
+          store_id: storeId,
+          category,
+          checked_at: new Date(Date.now() - (100 - n) * 60000).toISOString(),
+          items: Object.entries(lows).map(([id, low]) => ({ product_id: Number(id), is_low: low })),
+        });
+        assert.equal(res.status, 201);
+        return res;
+      };
+      const report = async (extra = "") =>
+        (await api(adminId, "GET", `/missing/report?category=${encodeURIComponent(category)}${extra}`)).body;
+
+      // Store A: p1 low, low -> flagged at default 2. p2 low, ok, low -> streak 1.
+      await check(storeA, { [p1]: true, [p2]: true });
+      await check(storeA, { [p1]: true, [p2]: false });
+      await check(storeA, { [p1]: true, [p2]: true });
+      // Store B: p1 low once -> streak 1, not flagged (streaks are per store).
+      await check(storeB, { [p1]: true, [p2]: false });
+
+      let body = await report();
+      assert.deepEqual(
+        body.data.map((r: any) => [r.store_id, r.product_id, r.streak]),
+        [[storeA, p1, 3]]
+      );
+      body = await report("&include_below=true");
+      assert.equal(body.data.length, 3);
+
+      // Category override 4 hides it; product override 1 shows p2 in A and p1 in B.
+      assert.equal((await api(adminId, "PUT", "/missing/thresholds", { scope: "category", key: category, threshold: 4 })).status, 200);
+      assert.equal((await report()).data.length, 0);
+      await api(adminId, "PUT", "/missing/thresholds", { scope: "product", key: p2, threshold: 1 });
+      assert.deepEqual((await report()).data.map((r: any) => [r.store_id, r.product_id]), [[storeA, p2]]);
+      await api(adminId, "PUT", "/missing/thresholds", { scope: "category", key: category, threshold: null });
+      assert.equal((await report()).data.length, 2);
+      assert.equal((await api(adminId, "PUT", "/missing/thresholds", { scope: "product", key: p2, threshold: 0 })).status, 400);
+
+      // An OK check resets the streak.
+      await check(storeA, { [p1]: false, [p2]: false });
+      assert.equal((await report()).data.length, 0);
+
+      // Resending a queued check is idempotent; employees can't read the report.
+      const dup = await api(employeeId, "POST", "/missing/checks", {
+        batch_id: `miss-${suffix}-1`, store_id: storeA, category, items: [{ product_id: p1, is_low: true }],
+      });
+      assert.equal(dup.status, 200);
+      assert.equal((await api(employeeId, "GET", "/missing/report")).status, 403);
+
+      const status = await api(employeeId, "GET", `/missing/store-status?store_id=${storeB}&category=${encodeURIComponent(category)}`);
+      assert.equal(status.body.find((r: any) => r.product_id === p1).streak, 1);
+
+      // Edit and delete own checks; others can't touch them.
+      const list = await api(employeeId, "GET", "/missing/checks?limit=50");
+      const latestB = list.body.find((c: any) => c.store_id === storeB);
+      assert.equal(latestB.low_count, 1);
+      assert.equal((await api(secondEmployeeId, "GET", `/missing/checks/${latestB.check_id}`)).status, 404);
+      assert.equal(
+        (await api(secondEmployeeId, "DELETE", `/missing/checks/${latestB.check_id}`)).status,
+        404
+      );
+      const edited = await api(employeeId, "PUT", `/missing/checks/${latestB.check_id}`, {
+        items: [{ product_id: p1, is_low: false }, { product_id: p2, is_low: true }],
+      });
+      assert.equal(edited.status, 200);
+      assert.equal(edited.body.items.length, 2);
+      const statusAfter = await api(employeeId, "GET", `/missing/store-status?store_id=${storeB}&category=${encodeURIComponent(category)}`);
+      assert.equal(statusAfter.body.find((r: any) => r.product_id === p1).streak, 0);
+      assert.equal(statusAfter.body.find((r: any) => r.product_id === p2).streak, 1);
+      assert.equal((await api(employeeId, "DELETE", `/missing/checks/${latestB.check_id}`)).status, 204);
+      assert.equal((await api(employeeId, "GET", `/missing/checks/${latestB.check_id}`)).status, 404);
+    });
+  });
 });

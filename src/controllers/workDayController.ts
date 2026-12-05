@@ -83,10 +83,10 @@ export const getDetailedWorkDaysReport = async (
         ? req.query.user_id.map((value) => Number(value)).filter(Number.isFinite)
         : [Number(req.query.user_id)].filter(Number.isFinite)
       : undefined;
-    const rawStatus = Array.isArray(req.query.status)
-      ? req.query.status[0]
-      : req.query.status;
-    const status = typeof rawStatus === "string" ? rawStatus : undefined;
+    const rawStatus = req.query.status;
+    const statuses = (Array.isArray(rawStatus) ? rawStatus : [rawStatus]).filter(
+      (value): value is string => typeof value === "string" && value.length > 0
+    );
 
     const limit = Math.max(1, Number(req.query.limit) || 20);
     const offset = Math.max(0, Number(req.query.offset) || 0);
@@ -97,7 +97,7 @@ export const getDetailedWorkDaysReport = async (
       targetUserIds: userIds,
       startDate: req.query.start_date as string | undefined,
       endDate: req.query.end_date as string | undefined,
-      status,
+      statuses,
       limit,
       offset,
     });
