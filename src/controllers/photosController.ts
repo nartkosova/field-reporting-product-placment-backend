@@ -5,10 +5,43 @@ import db from "../models/db";
 import { resolveWorkLogDayId } from "../services/workLogLinkService";
 import { extractPublicId } from "../utils/extractIds";
 import { RowDataPacket } from "mysql2";
+import { PoolConnection } from "mysql2/promise";
+import {
+  joinPhotoCategories,
+  parsePhotoCategories,
+} from "../utils/photoCategories";
 const { cloudinary } = require("../utils/cloudinary");
 
 const QUARTER_PHOTO_TYPES = new Set(["secondary_position_quarter"]);
 const QUARTER_PATTERN = /^Q[1-4]-\d{4}$/;
+
+const replacePhotoCategories = async (
+  connection: PoolConnection,
+  photoId: number | string,
+  categories: string[]
+) => {
+  await connection.query("DELETE FROM report_photo_categories WHERE photo_id = ?", [photoId]);
+  if (!categories.length) return;
+  await connection.query(
+    "INSERT INTO report_photo_categories (photo_id, category) VALUES ?",
+    [categories.map((category) => [photoId, category])]
+  );
+};
+
+const withTransaction = async <T>(work: (connection: PoolConnection) => Promise<T>) => {
+  const connection = await db.promise().getConnection();
+  try {
+    await connection.beginTransaction();
+    const result = await work(connection);
+    await connection.commit();
+    return result;
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+};
 
 export const uploadReportPhoto = async (
   req: Request,
@@ -19,6 +52,7 @@ export const uploadReportPhoto = async (
     const {
       photo_type,
       category,
+      categories,
       store_id,
       company,
       photo_description,
@@ -35,7 +69,9 @@ export const uploadReportPhoto = async (
       typeof value === "string" && QUARTER_PATTERN.test(value);
     const isLegacyQuarterUpload = isQuarterPhoto && !isQuarter(quarter) && isQuarter(category);
     const resolvedQuarter = isLegacyQuarterUpload ? category : quarter;
-    const resolvedCategory = isLegacyQuarterUpload ? "" : category;
+    const resolvedCategories = isLegacyQuarterUpload
+      ? []
+      : parsePhotoCategories(categories, category);
 
     if (isQuarterPhoto && !isQuarter(resolvedQuarter)) {
       res.status(400).json({ error: "Zgjidh kvartalin e fotos." });
@@ -45,7 +81,7 @@ export const uploadReportPhoto = async (
     if (
       !req.file ||
       !photo_type ||
-      !category ||
+      (!resolvedCategories.length && !isLegacyQuarterUpload) ||
       !store_id ||
       !tokenUserId ||
       !company
@@ -73,19 +109,24 @@ export const uploadReportPhoto = async (
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
-    await db
-      .promise()
-      .execute(query, [
+    await withTransaction(async (connection) => {
+      const [inserted] = await connection.execute(query, [
         photo_type,
         photoUrl,
         photo_description || null,
-        resolvedCategory,
+        joinPhotoCategories(resolvedCategories),
         isQuarterPhoto ? resolvedQuarter : null,
         company,
         tokenUserId,
         store_id,
         resolvedWorkLogDayId,
       ]);
+      await replacePhotoCategories(
+        connection,
+        (inserted as { insertId: number }).insertId,
+        resolvedCategories
+      );
+    });
 
     res.status(201).json({
       message: "Fotoja u ngarkua me sukses",
@@ -143,7 +184,11 @@ export const getAllReportPhotos = async (req: Request, res: Response) => {
       values.push(...storeIds);
     }
     if (cats.length) {
-      where.push(`rp.category IN (${cats.map(() => "?").join(",")})`);
+      where.push(
+        `EXISTS (SELECT 1 FROM report_photo_categories rpc WHERE rpc.photo_id = rp.photo_id AND rpc.category IN (${cats
+          .map(() => "?")
+          .join(",")}))`
+      );
       values.push(...cats);
     }
     if (types.length) {
@@ -342,8 +387,10 @@ export const getReportPhotoByPhotoId = async (
 
   try {
     const query = `
-      SELECT * FROM report_photos
-      WHERE photo_id = ? AND user_id = ?
+      SELECT rp.*,
+        (SELECT JSON_ARRAYAGG(rpc.category) FROM report_photo_categories rpc WHERE rpc.photo_id = rp.photo_id) AS categories
+      FROM report_photos rp
+      WHERE rp.photo_id = ? AND rp.user_id = ?
     `;
 
     const [results] = (await db
@@ -357,7 +404,8 @@ export const getReportPhotoByPhotoId = async (
       return;
     }
 
-    res.json(results[0]);
+    const photo = results[0];
+    res.json({ ...photo, categories: parsePhotoCategories(photo.categories, photo.category) });
   } catch (err) {
     console.error("Error fetching report photo by ID:", err);
     res.status(500).json({ error: "Internal server error" });
@@ -369,9 +417,10 @@ export const updateReportPhoto = async (
   res: Response
 ): Promise<void> => {
   const { photo_id } = req.params;
-  const { photo_type, category, store_id, photo_description } = req.body;
+  const { photo_type, category, categories, store_id, photo_description } = req.body;
+  const resolvedCategories = parsePhotoCategories(categories, category);
 
-  if (!photo_id || !photo_type || !category || !store_id) {
+  if (!photo_id || !photo_type || !resolvedCategories.length || !store_id) {
     res.status(400).json({
       error: "Detyrohen te mbushen të gjitha fushat përveq përshkrimit!",
     });
@@ -412,16 +461,18 @@ export const updateReportPhoto = async (
       WHERE photo_id = ?
     `;
 
-    const [result] = await db
-      .promise()
-      .query(query, [
+    const result = await withTransaction(async (connection) => {
+      const [updated] = await connection.query(query, [
         photo_type,
-        category,
+        joinPhotoCategories(resolvedCategories),
         store_id,
         photo_description || null,
         newPhotoUrl,
         photo_id,
       ]);
+      await replacePhotoCategories(connection, photo_id, resolvedCategories);
+      return updated;
+    });
 
     if ((result as any).affectedRows === 0) {
       res.status(404).json({ error: "Fotoja nuk egziston" });

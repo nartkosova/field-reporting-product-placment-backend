@@ -457,10 +457,11 @@ export const getPhotoCategoryBreakdown = async (
 
   const rows = await queryRows(
     `
-      SELECT rp.category AS label, COUNT(*) AS value
+      SELECT COALESCE(rpc.category, rp.category) AS label, COUNT(*) AS value
       FROM report_photos rp
+      LEFT JOIN report_photo_categories rpc ON rpc.photo_id = rp.photo_id
       ${scope.where}
-      GROUP BY rp.category
+      GROUP BY label
       ORDER BY value DESC
     `,
     scope.params

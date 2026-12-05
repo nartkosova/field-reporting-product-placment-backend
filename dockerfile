@@ -16,4 +16,4 @@ RUN npm run build
 EXPOSE 3000
 
 # Run compiled backend
-CMD ["node", "dist/index.js"]
+CMD ["node", "src/index.js"]
