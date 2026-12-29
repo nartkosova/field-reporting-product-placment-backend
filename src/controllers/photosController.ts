@@ -1,6 +1,7 @@
 // Adds req.file to Express requests, whichever tsconfig the editor picks up.
 /// <reference types="multer" />
 import { Request, RequestHandler, Response } from "express";
+import { dateRange } from "../utils/dateRange";
 import db from "../models/db";
 import { resolveWorkLogDayId } from "../services/workLogLinkService";
 import { extractPublicId } from "../utils/extractIds";
@@ -213,8 +214,9 @@ export const getAllReportPhotos = async (req: Request, res: Response) => {
       values.push(companyVal);
     }
     if (startDate && endDate) {
-      where.push(`DATE(rp.created_at) BETWEEN ? AND ?`);
-      values.push(startDate, endDate);
+      const dates = dateRange("rp.created_at", startDate, endDate);
+      where.push(...dates.clauses);
+      values.push(...dates.params);
     }
     const whereClause = where.length ? `WHERE ${where.join(" AND ")}` : "";
 
@@ -244,16 +246,12 @@ export const getAllReportPhotos = async (req: Request, res: Response) => {
       LIMIT ? OFFSET ?
     `;
 
-    const [results] = await db
-      .promise()
-      .query(query, [...values, parsedLimit, parsedOffset]);
-
-    const [countRows] = await db
-      .promise()
-      .query(
-        `SELECT COUNT(*) AS total FROM report_photos rp ${whereClause}`,
-        values
-      );
+    const [[results], [countRows]] = await Promise.all([
+      db.promise().query(query, [...values, parsedLimit, parsedOffset]),
+      db
+        .promise()
+        .query(`SELECT COUNT(*) AS total FROM report_photos rp ${whereClause}`, values),
+    ]);
 
     const total = (countRows as RowDataPacket[])[0].total;
 

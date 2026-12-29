@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import db from "../../models/db";
+import { dateRange } from "../../utils/dateRange";
 import { resolveWorkLogDayId } from "../../services/workLogLinkService";
 import { OkPacket, RowDataPacket } from "mysql2";
 import { v4 as uuidv4 } from "uuid";
@@ -77,35 +78,38 @@ export const getUserPresenceBatches = async (
     const limit = parseInt(req.query.limit as string) || 20;
     const offset = parseInt(req.query.offset as string) || 0;
 
+    // Picks the page of stores first, so the batch lookups run only for those.
     const query = `
-      SELECT 
-        lb.batch_id,
+      SELECT
+        latest.batch_id,
         s.store_name,
-        lb.created_at,
-        COUNT(pf.product_id) as product_count
+        latest.created_at,
+        (
+          SELECT COUNT(*) FROM podravka_facings pf
+          WHERE pf.batch_id = latest.batch_id
+        ) AS product_count
       FROM (
-        SELECT 
-          pf.store_id,
-          MAX(pf.created_at) AS created_at,
-          MAX(pf.batch_id) AS batch_id
-        FROM podravka_facings pf
-        JOIN (
-          SELECT store_id, MAX(created_at) AS max_created_at
+        SELECT
+          page.store_id,
+          page.created_at,
+          (
+            SELECT MAX(pf.batch_id) FROM podravka_facings pf
+            WHERE pf.record_type = 'PRESENCE'
+              AND pf.user_id = ?
+              AND pf.store_id = page.store_id
+              AND pf.created_at = page.created_at
+          ) AS batch_id
+        FROM (
+          SELECT store_id, MAX(created_at) AS created_at
           FROM podravka_facings
-          WHERE user_id = ? 
-            AND record_type = 'PRESENCE'
+          WHERE record_type = 'PRESENCE' AND user_id = ?
           GROUP BY store_id
-        ) latest ON pf.store_id = latest.store_id
-                 AND pf.created_at = latest.max_created_at
-        WHERE pf.user_id = ? 
-          AND pf.record_type = 'PRESENCE'
-        GROUP BY pf.store_id
-      ) lb
-      JOIN stores s ON lb.store_id = s.store_id
-      JOIN podravka_facings pf ON pf.batch_id = lb.batch_id
-      GROUP BY lb.batch_id, lb.store_id, lb.created_at, s.store_name
-      ORDER BY lb.created_at DESC
-      LIMIT ? OFFSET ?
+          ORDER BY created_at DESC, store_id ASC
+          LIMIT ? OFFSET ?
+        ) page
+      ) latest
+      JOIN stores s ON s.store_id = latest.store_id
+      ORDER BY latest.created_at DESC, latest.store_id ASC
     `;
 
     const [rows] = await db
@@ -172,8 +176,9 @@ export const getPodravkaFacingsReport = async (
     }
 
     if (start_date && end_date) {
-      conditions.push(`DATE(pf.created_at) BETWEEN ? AND ?`);
-      values.push(start_date, end_date);
+      const dates = dateRange("pf.created_at", String(start_date), String(end_date));
+      conditions.push(...dates.clauses);
+      values.push(...dates.params);
     }
 
     const whereClause = conditions.length
@@ -189,9 +194,6 @@ export const getPodravkaFacingsReport = async (
       ${whereClause}
     `;
 
-    const [countRows] = await db.promise().query(countQuery, [...values]);
-    const total = (countRows as RowDataPacket[])[0].total;
-
     const parsedLimit = parseInt(limit as string) || 50;
     const parsedOffset = parseInt(offset as string) || 0;
 
@@ -202,14 +204,6 @@ export const getPodravkaFacingsReport = async (
     ${whereClause}
     GROUP BY pp.category
   `;
-
-    const [totalsRows] = await db.promise().query(totalsQuery, values.slice(0)); // no limit/offset
-    const categoryTotals = Object.fromEntries(
-      (totalsRows as RowDataPacket[]).map((row) => [
-        row.product_category,
-        row.total_facings,
-      ])
-    );
 
     const dataQuery = `
       SELECT 
@@ -239,13 +233,20 @@ export const getPodravkaFacingsReport = async (
       LIMIT ? OFFSET ?
     `;
 
-    values.push(parsedLimit, parsedOffset);
+    const [[countRows], [totalsRows], [results]] = await Promise.all([
+      db.promise().query<RowDataPacket[]>(countQuery, values),
+      db.promise().query<RowDataPacket[]>(totalsQuery, values),
+      db.promise().query<RowDataPacket[]>(dataQuery, [...values, parsedLimit, parsedOffset]),
+    ]);
 
-    const [results] = await db.promise().query(dataQuery, values);
+    const total = countRows[0].total;
+    const categoryTotals = Object.fromEntries(
+      totalsRows.map((row) => [row.product_category, row.total_facings])
+    );
 
-    const enrichedResults = (results as RowDataPacket[]).map((row) => {
-      const total = categoryTotals[row.product_category] || 1;
-      const percentage = (row.total_facings / total) * 100;
+    const enrichedResults = results.map((row) => {
+      const categoryTotal = categoryTotals[row.product_category] || 1;
+      const percentage = (row.total_facings / categoryTotal) * 100;
       return {
         ...row,
         facing_percentage_in_category: parseFloat(percentage.toFixed(2)),
@@ -326,30 +327,28 @@ export const getPodravkaPresenceReport = async (
     const storeIds = stores.map((s) => s.store_id);
     const storePlaceholders = storeIds.map(() => "?").join(",");
 
-    // 3. Fetch Latest Batches (Existing Logic)
-    const latestBatchQuery = `
-      SELECT pf.store_id, pf.batch_id, pf.created_at
-      FROM podravka_facings pf
-      JOIN (
-        SELECT store_id, MAX(created_at) AS max_created_at
-        FROM podravka_facings
-        WHERE record_type = 'PRESENCE'
-          AND store_id IN (${storePlaceholders})
-        GROUP BY store_id
-      ) lb ON pf.store_id = lb.store_id AND pf.created_at = lb.max_created_at
-      WHERE pf.record_type = 'PRESENCE'
-      GROUP BY pf.store_id, pf.batch_id, pf.created_at
-    `;
-
-    const [latestBatches] = await db
-      .promise()
-      .query<RowDataPacket[]>(latestBatchQuery, storeIds);
+    // 3. Newest presence batch per store. One index lookup per store: asking
+    // for MAX(created_at) per store instead reads every presence row. The hint
+    // and the full ORDER BY are both needed: with created_at alone MySQL scans
+    // the wrong index and the request takes minutes.
+    const [latestBatches] = await db.promise().query<RowDataPacket[]>(
+      `
+        SELECT s.store_id, (
+          SELECT /*+ INDEX(pf idx_podravka_facings_latest_batch) */ pf.batch_id
+          FROM podravka_facings pf
+          WHERE pf.record_type = 'PRESENCE' AND pf.store_id = s.store_id
+          ORDER BY pf.record_type DESC, pf.store_id DESC, pf.created_at DESC
+          LIMIT 1
+        ) AS batch_id
+        FROM stores s
+        WHERE s.store_id IN (${storePlaceholders})
+      `,
+      storeIds
+    );
 
     const latestBatchByStore = new Map<number, string>();
     latestBatches.forEach((row) => {
-      if (!latestBatchByStore.has(row.store_id)) {
-        latestBatchByStore.set(row.store_id, row.batch_id);
-      }
+      if (row.batch_id) latestBatchByStore.set(row.store_id, row.batch_id);
     });
 
     // 4. Fetch Paginated Products (UPDATED with Category Filter)

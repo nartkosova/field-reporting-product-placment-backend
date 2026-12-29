@@ -3,3 +3,8 @@ node_modules
 dist
 podravka_backup.sql
 dump.sql
+.git
+.env.*
+# Database dumps must never end up in a published image. Only matches the
+# project root, so prisma/migrations/**/migration.sql is still included.
+*.sql

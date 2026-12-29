@@ -1,4 +1,5 @@
 import { WORKING_STATUSES_SQL } from "../utils/workLogStatus";
+import { dateRange } from "../utils/dateRange";
 import db from "../models/db";
 import { RowDataPacket } from "mysql2";
 import { storeVisibleToUsers } from "./storeAssignmentService";
@@ -62,15 +63,9 @@ const buildScope = (
     params.push(...filters.storeIds);
   }
 
-  if (filters.startDate) {
-    where.push(`DATE(${alias}.${dateColumn}) >= ?`);
-    params.push(filters.startDate);
-  }
-
-  if (filters.endDate) {
-    where.push(`DATE(${alias}.${dateColumn}) <= ?`);
-    params.push(filters.endDate);
-  }
+  const dates = dateRange(`${alias}.${dateColumn}`, filters.startDate, filters.endDate);
+  where.push(...dates.clauses);
+  params.push(...dates.params);
 
   return {
     where: where.length ? `WHERE ${where.join(" AND ")}` : "",
@@ -519,23 +514,11 @@ export const getStoreCoverage = async (filters: AnalyticsFilters) => {
     params.push(...filters.storeIds);
   }
 
-  const dateParams: Array<string | number> = [];
-  const dateFilter = (alias: string) => {
-    const clauses: string[] = [];
-    if (filters.startDate) {
-      clauses.push(`AND DATE(${alias}.created_at) >= ?`);
-      dateParams.push(filters.startDate);
-    }
-    if (filters.endDate) {
-      clauses.push(`AND DATE(${alias}.created_at) <= ?`);
-      dateParams.push(filters.endDate);
-    }
-    return clauses.join(" ");
-  };
+  const dates = dateRange("created_at", filters.startDate, filters.endDate);
+  const dateWhere = dates.clauses.length ? `WHERE ${dates.clauses.join(" AND ")}` : "";
 
-  const photoDates = dateFilter("rp");
-  const podravkaDates = dateFilter("pf");
-
+  // Each table is totalled per store before joining. Joining the raw rows
+  // would pair every photo of a store with every one of its facings.
   const rows = await queryRows(
     `
       SELECT
@@ -543,22 +526,31 @@ export const getStoreCoverage = async (filters: AnalyticsFilters) => {
         s.store_name,
         s.store_code,
         s.store_category,
-        COUNT(DISTINCT rp.photo_id) AS photo_count,
-        COUNT(DISTINCT pf.podravka_facings_id) AS facing_count,
+        COALESCE(photos.total, 0) AS photo_count,
+        COALESCE(facings.total, 0) AS facing_count,
         GREATEST(
-          COALESCE(MAX(DATE(rp.created_at)), '1000-01-01'),
-          COALESCE(MAX(DATE(pf.created_at)), '1000-01-01')
+          COALESCE(DATE(photos.last_at), '1000-01-01'),
+          COALESCE(DATE(facings.last_at), '1000-01-01')
         ) AS last_activity
       FROM stores s
-      LEFT JOIN report_photos rp ON rp.store_id = s.store_id ${photoDates}
-      LEFT JOIN podravka_facings pf ON pf.store_id = s.store_id ${podravkaDates}
+      LEFT JOIN (
+        SELECT store_id, COUNT(*) AS total, MAX(created_at) AS last_at
+        FROM report_photos
+        ${dateWhere}
+        GROUP BY store_id
+      ) photos ON photos.store_id = s.store_id
+      LEFT JOIN (
+        SELECT store_id, COUNT(*) AS total, MAX(created_at) AS last_at
+        FROM podravka_facings
+        ${dateWhere}
+        GROUP BY store_id
+      ) facings ON facings.store_id = s.store_id
       ${storeWhere.length ? `WHERE ${storeWhere.join(" AND ")}` : ""}
-      GROUP BY s.store_id, s.store_name, s.store_code, s.store_category
-      ORDER BY photo_count ASC, facing_count ASC, s.store_name ASC
+      ORDER BY photo_count ASC, facing_count ASC, s.store_name ASC, s.store_id ASC
     `,
-    // JOIN conditions are bound before the WHERE clause, so the date params
-    // for the two LEFT JOINs must come first.
-    [...dateParams, ...params]
+    // The derived tables come before the WHERE clause, so their date params
+    // are bound first.
+    [...dates.params, ...dates.params, ...params]
   );
 
   const stores = rows.map((row) => {

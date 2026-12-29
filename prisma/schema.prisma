@@ -272,6 +272,7 @@ model ReportPhoto {
   @@index([storeId], map: "store_id")
   @@index([workLogDayId], map: "idx_report_photos_work_log_day_id")
   @@index([quarter], map: "idx_report_photos_quarter")
+  @@index([createdAt, storeId], map: "idx_report_photos_created_store")
   @@map("report_photos")
 }
 
@@ -339,6 +340,10 @@ model PodravkaFacing {
   @@index([storeId], map: "store_id")
   @@index([productId], map: "product_id")
   @@index([workLogDayId], map: "idx_podravka_facings_work_log_day_id")
+  @@index([createdAt, storeId], map: "idx_podravka_facings_created_store")
+  @@index([recordType, userId, storeId, category, createdAt, facingsCount], map: "idx_podravka_facings_ppl_report")
+  @@index([recordType, storeId, createdAt, batchId], map: "idx_podravka_facings_latest_batch")
+  @@index([batchId, productId], map: "idx_podravka_facings_batch_product")
   @@map("podravka_facings")
 }
 
@@ -377,6 +382,8 @@ model CompetitorFacing {
   @@index([storeId], map: "store_id")
   @@index([competitorId], map: "competitor_id")
   @@index([workLogDayId], map: "idx_competitor_facings_work_log_day_id")
+  @@index([userId, storeId, category, createdAt, facingsCount, competitorId], map: "idx_competitor_facings_ppl_report")
+  @@index([createdAt, storeId], map: "idx_competitor_facings_created_store")
   @@map("competitor_facings")
 }
 
