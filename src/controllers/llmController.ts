@@ -1,5 +1,5 @@
 import { Request, Response } from "express";
-import { conversationChain } from "../utils/langchain";
+import { askOpenAI } from "../utils/openai";
 
 export const getAIResponse = async (
   req: Request,
@@ -12,9 +12,9 @@ export const getAIResponse = async (
       return;
     }
 
-    const result = await conversationChain.call({ input });
+    const message = await askOpenAI(input);
 
-    res.json({ message: result.response });
+    res.json({ message });
   } catch (error) {
     console.error("Error with AI response:", error);
     res.status(500).json({ error: "Internal Server Error" });

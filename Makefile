@@ -143,7 +143,7 @@ docker-build:
 	@echo "Building $(IMAGE):$(TAG) and $(IMAGE):$(GIT_TAG) for $(PLATFORM)..."
 	@docker build \
 		--platform $(PLATFORM) \
-		-f dockerfile \
+		-f Dockerfile \
 		-t $(IMAGE):$(TAG) \
 		-t $(IMAGE):$(GIT_TAG) \
 		.
